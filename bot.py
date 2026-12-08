@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import logging
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher
 from aiogram.filters import CommandStart
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
@@ -64,7 +64,6 @@ def save_profile(user_id, data):
     conn.close()
 
 
-@dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
@@ -75,7 +74,6 @@ async def start(message: Message, state: FSMContext):
     await state.set_state(Registration.name)
 
 
-@dp.message(Registration.name)
 async def get_name(message: Message, state: FSMContext):
     name = (message.text or "").strip()
     if not name or len(name) > 30:
@@ -87,7 +85,6 @@ async def get_name(message: Message, state: FSMContext):
     await state.set_state(Registration.age)
 
 
-@dp.message(Registration.age)
 async def get_age(message: Message, state: FSMContext):
     if not (message.text or "").isdigit():
         await message.answer("Напиши возраст числом.")
@@ -105,15 +102,13 @@ async def get_age(message: Message, state: FSMContext):
             [KeyboardButton(text="Мужской"),
              KeyboardButton(text="Женский")]
         ],
-        resize_keyboard=True,
-        one_time_keyboard=True
+        resize_keyboard=True
     )
 
     await message.answer("Укажи свой пол:", reply_markup=keyboard)
     await state.set_state(Registration.gender)
 
 
-@dp.message(Registration.gender)
 async def get_gender(message: Message, state: FSMContext):
     if message.text not in ["Мужской", "Женский"]:
         await message.answer("Выбери один из предложенных вариантов.")
@@ -127,18 +122,13 @@ async def get_gender(message: Message, state: FSMContext):
              KeyboardButton(text="Девушек")],
             [KeyboardButton(text="Всех")]
         ],
-        resize_keyboard=True,
-        one_time_keyboard=True
+        resize_keyboard=True
     )
 
-    await message.answer(
-        "Кого хочешь найти?",
-        reply_markup=keyboard
-    )
+    await message.answer("Кого хочешь найти?", reply_markup=keyboard)
     await state.set_state(Registration.preference)
 
 
-@dp.message(Registration.preference)
 async def get_preference(message: Message, state: FSMContext):
     choices = {
         "Парней": "Мужской",
@@ -154,8 +144,7 @@ async def get_preference(message: Message, state: FSMContext):
 
     keyboard = ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="Пропустить")]],
-        resize_keyboard=True,
-        one_time_keyboard=True
+        resize_keyboard=True
     )
 
     await message.answer(
@@ -165,7 +154,6 @@ async def get_preference(message: Message, state: FSMContext):
     await state.set_state(Registration.photo)
 
 
-@dp.message(Registration.photo)
 async def get_photo(message: Message, state: FSMContext):
     photo = None
 
