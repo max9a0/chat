@@ -1,8 +1,9 @@
 
 import asyncio
+import html
+import os
 import sqlite3
 import time
-import html
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
@@ -12,32 +13,29 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
-    KeyboardButton,
     ReplyKeyboardRemove,
+    KeyboardButton,
 )
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
-import os
 
 
 TOKEN = os.getenv("BOT_TOKEN")
-
 if not TOKEN:
-    raise RuntimeError("Не найдена переменная BOT_TOKEN")
-
+    raise RuntimeError("BOT_TOKEN не найден")
 
 bot = Bot(
-    token=TOKEN,
+    TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML)
 )
-
 dp = Dispatcher(storage=MemoryStorage())
 
+CHAT_TIME = 180
+LEAVE_COOLDOWN = 180
 
 # ---------------- DATABASE ----------------
 
-conn = sqlite3.connect("profiles.db")
+conn = sqlite3.connect("profiles.db", check_same_thread=False)
 cursor = conn.cursor()
 
 cursor.execute("""
@@ -50,13 +48,13 @@ CREATE TABLE IF NOT EXISTS profiles (
     photo TEXT
 )
 """)
-
 conn.commit()
 
 
 def get_profile(user_id):
     cursor.execute(
-        "SELECT name, age, gender, preference, photo FROM profiles WHERE user_id = ?",
+        "SELECT name, age, gender, preference, photo "
+        "FROM profiles WHERE user_id = ?",
         (user_id,)
     )
     row = cursor.fetchone()
@@ -73,13 +71,19 @@ def get_profile(user_id):
     }
 
 
-def save_profile(user_id, name, age, gender, preference, photo):
+def save_profile(user_id, data, photo):
     cursor.execute("""
-    INSERT OR REPLACE INTO profiles
-    (user_id, name, age, gender, preference, photo)
-    VALUES (?, ?, ?, ?, ?, ?)
-    """, (user_id, name, age, gender, preference, photo))
-
+        INSERT OR REPLACE INTO profiles
+        (user_id, name, age, gender, preference, photo)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (
+        user_id,
+        data["name"],
+        data["age"],
+        data["gender"],
+        data["preference"],
+        photo
+    ))
     conn.commit()
 
 
@@ -131,52 +135,43 @@ waiting_users = []
 active_matches = {}
 match_started_at = {}
 timer_tasks = {}
-
 consents = {}
 revealed_pairs = {}
-
-# user_id -> timestamp окончания блокировки
 cooldowns = {}
 
 search_lock = asyncio.Lock()
-
-CHAT_DURATION = 180
-LEAVE_COOLDOWN = 180
 
 
 def pair_key(a, b):
     return tuple(sorted((a, b)))
 
 
-def get_remaining(user_id):
+def remaining_time(user_id):
     started = match_started_at.get(user_id)
 
     if started is None:
         return 0
 
-    return max(0, CHAT_DURATION - int(time.time() - started))
+    return max(0, CHAT_TIME - int(time.time() - started))
 
 
-def get_cooldown_remaining(user_id):
+def cooldown_remaining(user_id):
     until = cooldowns.get(user_id, 0)
-    remaining = int(until - time.time())
+    remaining = max(0, int(until - time.time()))
 
-    if remaining <= 0:
+    if remaining == 0:
         cooldowns.pop(user_id, None)
-        return 0
 
     return remaining
 
 
-def format_time(seconds):
-    minutes = seconds // 60
-    secs = seconds % 60
-    return f"{minutes}:{secs:02d}"
+def clock(seconds):
+    return f"{seconds // 60}:{seconds % 60:02d}"
 
 
-# ---------------- PROFILE ----------------
+# ---------------- PROFILE CARD ----------------
 
-async def send_profile_card(bot, recipient_id, profile):
+async def send_profile_card(user_id, profile):
     name = html.escape(str(profile["name"]))
     gender = html.escape(str(profile["gender"]))
 
@@ -188,12 +183,12 @@ async def send_profile_card(bot, recipient_id, profile):
 
     if profile["photo"]:
         await bot.send_photo(
-            recipient_id,
+            user_id,
             profile["photo"],
             caption=text
         )
     else:
-        await bot.send_message(recipient_id, text)
+        await bot.send_message(user_id, text)
 
 
 # ---------------- START ----------------
@@ -201,52 +196,49 @@ async def send_profile_card(bot, recipient_id, profile):
 @dp.message(CommandStart())
 async def start_handler(message: Message, state: FSMContext):
     user_id = message.from_user.id
+    await state.clear()
 
-    profile = get_profile(user_id)
-
-    if profile:
-        await state.clear()
+    if get_profile(user_id):
         await message.answer(
             "С возвращением! 👋",
             reply_markup=main_keyboard
         )
         return
 
-    await state.clear()
-
     await message.answer(
-        "Привет! Давай создадим твою анкету.\n\nКак тебя называть?",
+        "Привет! Давай создадим анкету.\n\nКак тебя называть?",
         reply_markup=ReplyKeyboardRemove()
     )
-
     await state.set_state(Registration.name)
 
 
 @dp.message(Registration.name)
-async def registration_name(message: Message, state: FSMContext):
+async def reg_name(message: Message, state: FSMContext):
+    if not message.text:
+        await message.answer("Напиши своё имя.")
+        return
+
     name = message.text.strip()
 
-    if len(name) > 30:
-        await message.answer("Слишком длинное имя. Максимум 30 символов.")
+    if not 1 <= len(name) <= 30:
+        await message.answer("Имя должно содержать от 1 до 30 символов.")
         return
 
     await state.update_data(name=name)
-
     await message.answer("Сколько тебе лет?")
-
     await state.set_state(Registration.age)
 
 
 @dp.message(Registration.age)
-async def registration_age(message: Message, state: FSMContext):
+async def reg_age(message: Message, state: FSMContext):
     if not message.text or not message.text.isdigit():
         await message.answer("Введи возраст числом.")
         return
 
     age = int(message.text)
 
-    if age < 18 or age > 99:
-        await message.answer("Бот предназначен только для пользователей 18+.")
+    if not 18 <= age <= 99:
+        await message.answer("Бот предназначен для пользователей 18+.")
         return
 
     await state.update_data(age=age)
@@ -260,14 +252,13 @@ async def registration_age(message: Message, state: FSMContext):
     )
 
     await message.answer("Укажи свой пол:", reply_markup=keyboard)
-
     await state.set_state(Registration.gender)
 
 
 @dp.message(Registration.gender)
-async def registration_gender(message: Message, state: FSMContext):
+async def reg_gender(message: Message, state: FSMContext):
     if message.text not in ["Мужской", "Женский"]:
-        await message.answer("Выбери один из предложенных вариантов.")
+        await message.answer("Выбери Мужской или Женский.")
         return
 
     await state.update_data(gender=message.text)
@@ -281,26 +272,20 @@ async def registration_gender(message: Message, state: FSMContext):
         resize_keyboard=True
     )
 
-    await message.answer(
-        "Кого хочешь найти?",
-        reply_markup=keyboard
-    )
-
+    await message.answer("Кого хочешь найти?", reply_markup=keyboard)
     await state.set_state(Registration.preference)
 
 
 @dp.message(Registration.preference)
-async def registration_preference(message: Message, state: FSMContext):
+async def reg_preference(message: Message, state: FSMContext):
     if message.text not in ["Мужской", "Женский", "Любой"]:
-        await message.answer("Выбери один из предложенных вариантов.")
+        await message.answer("Выбери один из вариантов.")
         return
 
     await state.update_data(preference=message.text)
 
     keyboard = ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="Пропустить")]
-        ],
+        keyboard=[[KeyboardButton(text="Пропустить")]],
         resize_keyboard=True
     )
 
@@ -308,96 +293,69 @@ async def registration_preference(message: Message, state: FSMContext):
         "Отправь фотографию для анкеты или нажми «Пропустить».",
         reply_markup=keyboard
     )
-
     await state.set_state(Registration.photo)
 
 
 @dp.message(Registration.photo)
-async def registration_photo(message: Message, state: FSMContext):
+async def reg_photo(message: Message, state: FSMContext):
     photo = None
 
     if message.photo:
         photo = message.photo[-1].file_id
-
-    elif message.text != "Пропустить":
-        await message.answer(
-            "Отправь фотографию или нажми «Пропустить»."
-        )
+    elif message.text == "Пропустить":
+        photo = None
+    else:
+        await message.answer("Отправь фото или нажми «Пропустить».")
         return
 
     data = await state.get_data()
-
-    save_profile(
-        message.from_user.id,
-        data["name"],
-        data["age"],
-        data["gender"],
-        data["preference"],
-        photo
-    )
-
+    save_profile(message.from_user.id, data, photo)
     await state.clear()
 
     await message.answer(
-        "✅ Анкета создана!\n\nТеперь можешь искать собеседника.",
+        "✅ Анкета создана! Теперь можешь искать собеседника.",
         reply_markup=main_keyboard
     )
 
 
-# ---------------- SEARCH ----------------
+# ---------------- COMPATIBILITY ----------------
 
-def compatible(profile_a, profile_b):
-    a_wants = profile_a["preference"]
-    b_wants = profile_b["preference"]
-
-    a_gender = profile_a["gender"]
-    b_gender = profile_b["gender"]
-
-    a_ok = a_wants == "Любой" or a_wants == b_gender
-    b_ok = b_wants == "Любой" or b_wants == a_gender
-
+def compatible(a, b):
+    a_ok = a["preference"] == "Любой" or a["preference"] == b["gender"]
+    b_ok = b["preference"] == "Любой" or b["preference"] == a["gender"]
     return a_ok and b_ok
 
 
-@dp.message(F.text == "🔎 Найти собеседника")
-async def start_search(message: Message):
-    user_id = message.from_user.id
+# ---------------- SEARCH ENGINE ----------------
 
-    if user_id in active_matches:
-        await message.answer("Ты уже общаешься с собеседником.")
-        return
-
-    remaining = get_cooldown_remaining(user_id)
-
-    if remaining > 0:
-        await message.answer(
-            "Никаких тебе грязнулек в ближайшие 3 минуты 😈\n\n"
-            f"До окончания блокировки: {format_time(remaining)}"
-        )
-        return
-
+async def search_for_user(user_id):
     profile = get_profile(user_id)
 
     if not profile:
-        await message.answer("Сначала создай анкету через /start.")
+        await bot.send_message(
+            user_id,
+            "Сначала создай анкету через /start.",
+            reply_markup=main_keyboard
+        )
         return
 
     async with search_lock:
-
         if user_id in active_matches:
-            return
-
-        remaining = get_cooldown_remaining(user_id)
-
-        if remaining > 0:
-            await message.answer(
-                "Никаких тебе грязнулек в ближайшие 3 минуты 😈\n\n"
-                f"Осталось ждать: {format_time(remaining)}"
-            )
+            await bot.send_message(user_id, "Ты уже находишься в чате.")
             return
 
         if user_id in waiting_users:
-            await message.answer("Ты уже находишься в поиске.")
+            await bot.send_message(user_id, "Ты уже находишься в поиске.")
+            return
+
+        cooldown = cooldown_remaining(user_id)
+        if cooldown:
+            await bot.send_message(
+                user_id,
+                "Никаких тебе грязнулек в ближайшие 3 минуты 😈\n\n"
+                f"Осталось ждать: {clock(cooldown)}",
+                reply_markup=main_keyboard
+            )
             return
 
         candidate_id = None
@@ -416,9 +374,11 @@ async def start_search(message: Message):
         if candidate_id is None:
             waiting_users.append(user_id)
 
-            await message.answer(
+            await bot.send_message(
+                user_id,
                 "🔎 Ищем тебе собеседника...\n"
-                "Как только найдём — сразу сообщим."
+                "Как только найдём — сразу сообщим.",
+                reply_markup=main_keyboard
             )
             return
 
@@ -426,76 +386,73 @@ async def start_search(message: Message):
         active_matches[candidate_id] = user_id
 
         started = time.time()
-
         match_started_at[user_id] = started
         match_started_at[candidate_id] = started
 
         key = pair_key(user_id, candidate_id)
-
         consents.pop(key, None)
         revealed_pairs.discard(key)
 
-    await send_profile_card(
-        bot,
-        user_id,
-        get_profile(candidate_id)
-    )
+    # Отправляем анкеты обоим
+    try:
+        await send_profile_card(user_id, get_profile(candidate_id))
+        await send_profile_card(candidate_id, get_profile(user_id))
 
-    await send_profile_card(
-        bot,
-        candidate_id,
-        get_profile(user_id)
-    )
+        await bot.send_message(
+            user_id,
+            "🎉 Собеседник найден!\n💬 Можете начинать общение.",
+            reply_markup=chat_keyboard()
+        )
 
-    await bot.send_message(
-        user_id,
-        "💬 Можете начинать общение!",
-        reply_markup=chat_keyboard()
-    )
+        await bot.send_message(
+            candidate_id,
+            "🎉 Собеседник найден!\n💬 Можете начинать общение.",
+            reply_markup=chat_keyboard()
+        )
 
-    await bot.send_message(
-        candidate_id,
-        "💬 Можете начинать общение!",
-        reply_markup=chat_keyboard()
-    )
+        task = asyncio.create_task(countdown(user_id, candidate_id))
+        timer_tasks[key] = task
 
-    task = asyncio.create_task(
-        countdown(user_id, candidate_id)
-    )
+    except Exception as error:
+        print("Ошибка создания чата:", error)
+        await finish_match(user_id)
 
-    timer_tasks[key] = task
+
+@dp.message(F.text == "🔎 Найти собеседника")
+async def find_button(message: Message):
+    await search_for_user(message.from_user.id)
 
 
 # ---------------- TIMER ----------------
 
-async def countdown(user_a, user_b):
-    key = pair_key(user_a, user_b)
-
-    await asyncio.sleep(CHAT_DURATION)
-
-    if active_matches.get(user_a) != user_b:
-        return
-
-    if active_matches.get(user_b) != user_a:
-        return
+async def countdown(a, b):
+    key = pair_key(a, b)
 
     try:
+        await asyncio.sleep(CHAT_TIME)
+
+        if active_matches.get(a) != b:
+            return
+
         await bot.send_message(
-            user_a,
+            a,
             "⏰ Три минуты прошли! Теперь можешь сменить собеседника.",
             reply_markup=next_keyboard()
         )
 
         await bot.send_message(
-            user_b,
+            b,
             "⏰ Три минуты прошли! Теперь можешь сменить собеседника.",
             reply_markup=next_keyboard()
         )
 
-    except Exception:
+    except asyncio.CancelledError:
         pass
-
-    timer_tasks.pop(key, None)
+    except Exception as error:
+        print("Ошибка таймера:", error)
+    finally:
+        if timer_tasks.get(key) == asyncio.current_task():
+            timer_tasks.pop(key, None)
 
 
 @dp.message(F.text == "⏳ Таймер")
@@ -506,11 +463,11 @@ async def timer_button(message: Message):
         await message.answer("Ты сейчас не в чате.")
         return
 
-    remaining = get_remaining(user_id)
+    remaining = remaining_time(user_id)
 
-    if remaining > 0:
+    if remaining:
         await message.answer(
-            f"⏳ До смены собеседника: {format_time(remaining)}"
+            f"⏳ До смены собеседника: {clock(remaining)}"
         )
     else:
         await message.answer(
@@ -519,9 +476,9 @@ async def timer_button(message: Message):
         )
 
 
-# ---------------- FINISH MATCH ----------------
+# ---------------- FINISH CHAT ----------------
 
-async def finish_match(user_id, notify_text=None):
+async def finish_match(user_id, partner_notice=None):
     partner_id = active_matches.get(user_id)
 
     if partner_id is None:
@@ -539,15 +496,8 @@ async def finish_match(user_id, notify_text=None):
     revealed_pairs.discard(key)
 
     task = timer_tasks.pop(key, None)
-
     if task and task != asyncio.current_task():
         task.cancel()
-
-    if notify_text:
-        try:
-            await bot.send_message(partner_id, notify_text)
-        except Exception:
-            pass
 
     try:
         await bot.send_message(
@@ -555,63 +505,53 @@ async def finish_match(user_id, notify_text=None):
             "Чат завершён.",
             reply_markup=main_keyboard
         )
-    except Exception:
-        pass
+    except Exception as error:
+        print("Ошибка уведомления:", error)
 
     try:
         await bot.send_message(
             partner_id,
-            "Собеседник покинул чат.",
+            partner_notice or "Собеседник завершил чат.",
             reply_markup=main_keyboard
         )
-    except Exception:
-        pass
+    except Exception as error:
+        print("Ошибка уведомления:", error)
 
     return partner_id
 
 
-# ---------------- NEXT PARTNER ----------------
+# ---------------- NEXT ----------------
 
 @dp.message(F.text == "⏭ Следующий")
-async def next_partner(message: Message):
+async def next_button(message: Message):
     user_id = message.from_user.id
 
     if user_id not in active_matches:
         await message.answer("Ты сейчас не в чате.")
         return
 
-    remaining = get_remaining(user_id)
+    remaining = remaining_time(user_id)
 
-    if remaining > 0:
+    if remaining:
         await message.answer(
-            f"Ещё рано! До смены собеседника: {format_time(remaining)}"
+            f"Ещё рано! Осталось: {clock(remaining)}"
         )
         return
 
     await finish_match(user_id)
-
-    await start_search(
-        Message.model_validate({
-            "message_id": message.message_id,
-            "date": message.date,
-            "chat": message.chat.model_dump(),
-            "from": message.from_user.model_dump(),
-            "text": "🔎 Найти собеседника"
-        })
-    )
+    await search_for_user(user_id)
 
 
 # ---------------- LEAVE WITH COOLDOWN ----------------
 
 @dp.message(F.text == "🚪 Покинуть чат")
-async def leave_chat(message: Message):
+async def leave_button(message: Message):
     user_id = message.from_user.id
 
     if user_id not in active_matches:
         await message.answer("Ты сейчас не в чате.")
         return
 
-    # Блокируем поиск для того, кто нажал кнопку
     cooldowns[user_id] = time.time() + LEAVE_COOLDOWN
 
     await finish_match(
@@ -623,51 +563,46 @@ async def leave_chat(message: Message):
         user_id,
         "🚪 Ты покинул чат.\n\n"
         "Никаких тебе грязнулек в ближайшие 3 минуты 😈\n"
-        "Поиск временно заблокирован."
+        "Поиск временно заблокирован.",
+        reply_markup=main_keyboard
     )
 
 
 # ---------------- EXCHANGE USERNAMES ----------------
 
-async def request_exchange(user_id):
+@dp.message(F.text == "🤝 Обменяться никами")
+async def exchange_button(message: Message):
+    user_id = message.from_user.id
     partner_id = active_matches.get(user_id)
 
-    if partner_id is None:
-        await bot.send_message(user_id, "Ты сейчас не в чате.")
+    if not partner_id:
+        await message.answer("Ты сейчас не в чате.")
         return
 
     key = pair_key(user_id, partner_id)
 
     if key in revealed_pairs:
-        await bot.send_message(
-            user_id,
-            "Вы уже обменялись никами."
-        )
+        await message.answer("Вы уже обменялись никами.")
         return
 
     votes = consents.setdefault(key, set())
 
     if user_id in votes:
-        await bot.send_message(
-            user_id,
-            "Твоё согласие уже принято. Ждём собеседника."
-        )
+        await message.answer("Твоё согласие уже принято. Ждём собеседника.")
         return
 
     votes.add(user_id)
 
     if len(votes) < 2:
-        await bot.send_message(
-            user_id,
-            "🤝 Твоё согласие принято! Ждём согласия собеседника."
+        await message.answer(
+            "🤝 Согласие принято! Ждём согласия собеседника."
         )
 
         await bot.send_message(
             partner_id,
             "🤝 Собеседник хочет обменяться никами!\n"
-            "Если согласен — нажми «Обменяться никами» в нижнем меню."
+            "Если согласен — нажми кнопку в нижнем меню."
         )
-
         return
 
     revealed_pairs.add(key)
@@ -677,13 +612,12 @@ async def request_exchange(user_id):
         chat_b = await bot.get_chat(partner_id)
 
         username_a = (
-            f"@{chat_a.username}"
-            if chat_a.username else "У пользователя нет username"
+            f"@{chat_a.username}" if chat_a.username
+            else "У пользователя нет username"
         )
-
         username_b = (
-            f"@{chat_b.username}"
-            if chat_b.username else "У пользователя нет username"
+            f"@{chat_b.username}" if chat_b.username
+            else "У пользователя нет username"
         )
 
         await bot.send_message(
@@ -696,16 +630,12 @@ async def request_exchange(user_id):
             f"🤝 Собеседник согласился!\nЕго Telegram: {username_a}"
         )
 
-    except Exception:
+    except Exception as error:
+        print("Ошибка обмена никами:", error)
         await bot.send_message(
             user_id,
             "Не удалось получить username."
         )
-
-
-@dp.message(F.text == "🤝 Обменяться никами")
-async def exchange_button(message: Message):
-    await request_exchange(message.from_user.id)
 
 
 # ---------------- MESSAGE RELAY ----------------
@@ -733,9 +663,7 @@ async def relay_messages(message: Message):
         return
 
     if message.location or message.venue:
-        await message.answer(
-            "Передача геолокации запрещена."
-        )
+        await message.answer("Передача геолокации запрещена.")
         return
 
     partner_id = active_matches.get(user_id)
@@ -749,14 +677,9 @@ async def relay_messages(message: Message):
             from_chat_id=message.chat.id,
             message_id=message.message_id
         )
-
-    except TelegramBadRequest:
-        await message.answer(
-            "Не удалось отправить это сообщение."
-        )
-
-    except Exception:
-        pass
+    except Exception as error:
+        print("Ошибка передачи сообщения:", error)
+        await message.answer("Не удалось отправить сообщение.")
 
 
 # ---------------- RUN ----------------
