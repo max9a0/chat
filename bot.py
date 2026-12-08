@@ -1,5 +1,6 @@
 
 import asyncio
+import html
 import logging
 import math
 import os
@@ -16,6 +17,7 @@ from aiogram.types import (
     Message,
     CallbackQuery,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     KeyboardButton,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
@@ -240,6 +242,37 @@ def time_words(seconds):
 
 
 # =========================
+# ПОКАЗ АНКЕТЫ СОБЕСЕДНИКА
+# =========================
+
+async def send_profile_card(bot, recipient_id, profile):
+    name = html.escape(profile["name"])
+    age = profile["age"]
+    gender = html.escape(profile["gender"])
+
+    caption = (
+        "👤 <b>Анкета собеседника</b>\n\n"
+        f"Имя: {name}\n"
+        f"Возраст: {age}\n"
+        f"Пол: {gender}"
+    )
+
+    photo_file_id = profile.get("photo_file_id")
+
+    if photo_file_id:
+        await bot.send_photo(
+            chat_id=recipient_id,
+            photo=photo_file_id,
+            caption=caption
+        )
+    else:
+        await bot.send_message(
+            chat_id=recipient_id,
+            text=caption
+        )
+
+
+# =========================
 # ТАЙМЕР
 # =========================
 
@@ -257,7 +290,6 @@ async def countdown(user_a, user_b, started, bot):
     if match_started_at.get(user_a) != started:
         return
 
-    # После трёх минут меняем нижнюю клавиатуру
     for user_id in (user_a, user_b):
         try:
             await bot.send_message(
@@ -339,15 +371,32 @@ async def start_search(user_id, bot):
         revealed_pairs.discard(key)
 
     try:
+        # Сначала показываем каждому анкету другого участника
+        profile_a = get_profile(user_id)
+        profile_b = get_profile(partner_id)
+
         await bot.send_message(
             user_id,
-            "🎉 Собеседник найден! Можете начинать общение.",
+            "🎉 Собеседник найден! Вот его анкета:"
+        )
+        await send_profile_card(bot, user_id, profile_b)
+
+        await bot.send_message(
+            partner_id,
+            "🎉 Собеседник найден! Вот его анкета:"
+        )
+        await send_profile_card(bot, partner_id, profile_a)
+
+        # Затем запускаем общение и показываем нижние кнопки
+        await bot.send_message(
+            user_id,
+            "💬 Можете начинать общение!",
             reply_markup=timer_keyboard
         )
 
         await bot.send_message(
             partner_id,
-            "🎉 Собеседник найден! Можете начинать общение.",
+            "💬 Можете начинать общение!",
             reply_markup=timer_keyboard
         )
 
@@ -453,7 +502,7 @@ async def start_handler(message: Message, state: FSMContext):
 
     if user_id in active_matches:
         await message.answer(
-            "Ты уже общаешься. Нажми кнопку «⏳ Таймер» внизу."
+            "Ты уже общаешься. Нажми «⏳ Таймер» внизу."
         )
         return
 
@@ -466,9 +515,11 @@ async def start_handler(message: Message, state: FSMContext):
         )
         return
 
+    # Убираем старую клавиатуру на время регистрации
     await message.answer(
         "Привет! Добро пожаловать в ANON DATE.\n\n"
-        "Для регистрации введи своё имя или ник:"
+        "Для регистрации введи своё имя или ник:",
+        reply_markup=ReplyKeyboardRemove()
     )
 
     await state.set_state(Registration.name)
@@ -576,7 +627,8 @@ async def registration_photo(message: Message, state: FSMContext):
     await state.clear()
 
     await message.answer(
-        "✅ Анкета готова! Теперь можешь искать собеседника.",
+        "✅ Анкета создана!\n\n"
+        "Теперь можешь искать собеседника.",
         reply_markup=main_keyboard
     )
 
@@ -648,7 +700,7 @@ async def stop_command(message: Message):
 
         if remaining > 0:
             await message.answer(
-                f"Чат нельзя завершить раньше времени. "
+                "Чат нельзя завершить раньше времени. "
                 f"Осталось {time_words(remaining)}."
             )
         else:
@@ -755,7 +807,6 @@ async def relay_messages(message: Message, bot: Bot):
     if partner_id is None:
         return
 
-    # Защита от передачи контактов и геолокации
     if message.contact:
         await message.answer("Передача контактов запрещена.")
         return
@@ -764,7 +815,6 @@ async def relay_messages(message: Message, bot: Bot):
         await message.answer("Передача геолокации запрещена.")
         return
 
-    # Не пересылаем нажатия кнопок управления
     if message.text in (
         "⏳ Таймер",
         "⏭ Следующий",
